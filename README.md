@@ -86,6 +86,10 @@ This laptop needs ~19 ms for even an empty HTTP request, so absolute latencies a
 
 The demo's collector forwarded its warning-and-worse logs to `/v1/logs` for about 3 hours, while failures were switched on through the demo's feature flags.
 
+![OpenTelemetry Demo feature flags, with adFailure switched on](docs/flags.png)
+
+*The demo's flagd configurator (`http://localhost:8080/feature`). Switching a flag on, such as `adFailure` or `paymentFailure`, makes that service fail, and its error logs flow into LogPulse.*
+
 | | |
 |---|---|
 | Incidents | 10,345 |
