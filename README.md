@@ -6,6 +6,10 @@ LogPulse is an asynchronous incident-triage pipeline. Services send their error 
 
 On a live run against the [OpenTelemetry Demo](https://github.com/open-telemetry/opentelemetry-demo) shop, LogPulse handled **10,345 incidents with 18 LLM calls and 10,931 tokens**. Calling the LLM for every log would have cost about 6.3 million tokens, so that is **99.8% fewer**.
 
+![LogPulse dashboard during a live OpenTelemetry Demo run](docs/dashboard.png)
+
+*The dashboard during a later live run with the demo's failure flags on: 12,046 incidents, 30 LLM calls, 99.8% answered from cache. "Rule precision" shows a dash because live demo logs carry no ground-truth labels; precision is measured on the labelled datasets (Results, section 4).*
+
 ## Why
 
 Production failures repeat. A service that breaks at 2 a.m. writes the same error thousands of times, and only the numbers change: `timeout after 3000ms`, `timeout after 3012ms`, and so on. In the live run, 10,345 error logs held only 14 kinds of problem.
