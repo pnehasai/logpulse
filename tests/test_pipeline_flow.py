@@ -87,8 +87,8 @@ def pipeline(tmp_path, monkeypatch):
 
 async def _drain_queue():
     while not app_module.COMPILE_QUEUE.empty():
-        message, log_id = app_module.COMPILE_QUEUE.get_nowait()
-        await app_module.handle_cache_miss(message, log_id)
+        message, log_id, context = app_module.COMPILE_QUEUE.get_nowait()
+        await app_module.handle_cache_miss(message, log_id, context)
 
 
 def _rows(db, sql):
@@ -164,7 +164,7 @@ async def test_lock_loser_waits_for_a_slow_winner(pipeline):
     groq = use_groq(groq_reply(r"Disk usage at \d+%", "Free disk space."))
     message = "Disk usage at 95%"
     await app_module.process_payload({"service": "s", "level": "ERROR", "message": message})
-    _, log_id = app_module.COMPILE_QUEUE.get_nowait()
+    _, log_id, _ = app_module.COMPILE_QUEUE.get_nowait()
     assert await app_module.try_acquire_compile_lock(message)  # the "other instance" wins
 
     async def slow_winner():
@@ -183,7 +183,7 @@ async def test_lock_loser_compiles_itself_if_the_winner_dies(pipeline):
     groq = use_groq(groq_reply(r"Disk usage at \d+%", "Free disk space."))
     message = "Disk usage at 95%"
     await app_module.process_payload({"service": "s", "level": "ERROR", "message": message})
-    _, log_id = app_module.COMPILE_QUEUE.get_nowait()
+    _, log_id, _ = app_module.COMPILE_QUEUE.get_nowait()
     assert await app_module.try_acquire_compile_lock(message)
 
     async def dying_winner():

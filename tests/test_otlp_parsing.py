@@ -52,3 +52,38 @@ def test_missing_service_name_and_empty_bodies():
 def test_empty_or_garbage_request_gives_nothing():
     assert parse_otlp_logs({}, min_severity=0) == []
     assert parse_otlp_logs({"resourceLogs": None}, min_severity=0) == []
+
+
+def test_record_attributes_become_llm_context_without_secrets_or_ids():
+    body = {"resourceLogs": [{
+        "resource": {"attributes": [
+            {"key": "service.name", "value": {"stringValue": "payment"}},
+            {"key": "service.version", "value": {"stringValue": "2.1.0"}},
+            {"key": "host.id", "value": {"stringValue": "abc123"}},           # machine detail: not passed on
+        ]},
+        "scopeLogs": [{"scope": {"name": "paymentservice"}, "logRecords": [{
+            "severityNumber": 17,
+            "body": {"stringValue": "Payment request failed. Invalid token."},
+            "attributes": [
+                {"key": "exception.type", "value": {"stringValue": "TokenError"}},
+                {"key": "rpc.method", "value": {"stringValue": "Charge"}},
+                {"key": "app.loyalty.level", "value": {"stringValue": "gold"}},
+                {"key": "user.email", "value": {"stringValue": "a@b.com"}},           # sensitive key: dropped
+                {"key": "app.payment.card_number", "value": {"stringValue": "4111"}},  # sensitive key: dropped
+                {"key": "trace_id", "value": {"stringValue": "f00d"}},                # id: dropped
+            ],
+        }]}],
+    }]}
+    (payload,) = parse_otlp_logs(body, min_severity=13)
+    assert payload["message"] == "Payment request failed. Invalid token."
+    assert payload["context"] == {
+        "service.version": "2.1.0", "otel.scope.name": "paymentservice",
+        "exception.type": "TokenError", "rpc.method": "Charge", "app.loyalty.level": "gold",
+    }
+
+
+def test_long_attribute_values_are_capped():
+    body = _request([{"severityNumber": 17, "body": {"stringValue": "boom"},
+                      "attributes": [{"key": "exception.message", "value": {"stringValue": "x" * 1000}}]}])
+    (payload,) = parse_otlp_logs(body, min_severity=13)
+    assert len(payload["context"]["exception.message"]) == 303  # 300 characters + "..."

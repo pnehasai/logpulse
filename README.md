@@ -48,7 +48,7 @@ Log tools can already group similar lines into patterns (for example the Drain a
 2. **L1.** Each consumer tries the saved regexes held in its own memory.
 3. **L2.** On an L1 miss, it checks Redis, which every instance shares, so a rule learned by one instance is free for the others.
 4. **Compile.** On a miss in both, the incident joins a compile queue, which checks the cache again before calling the LLM. Another incident of the same kind may have just been learned. A Redis `SET NX` lock stops two instances paying for the same message.
-5. **LLM.** Presidio removes personal data (emails, phone numbers, cards, IPs, IBANs, SSNs). Groq then answers in JSON: `{regex_pattern, engineering_fix}`.
+5. **LLM.** Presidio removes personal data (emails, phone numbers, cards, IPs, IBANs, SSNs). The prompt carries the log text plus, for OpenTelemetry logs, the attributes sent with it (exception type and message, the failing component, service version), with secrets and trace ids dropped. Groq answers in JSON: `{regex_pattern, engineering_fix}`. The regex is written from the log text only, so matching never depends on the attributes.
 6. **Guardrails.** A regex is saved only if it passes four checks:
    - it compiles;
    - it finishes quickly on a stress test run in a separate process (protection against ReDoS);
@@ -74,11 +74,11 @@ All numbers below are computed from these tables by `GET /metrics/summary`. At s
 | LLM | Groq, `openai/gpt-oss-120b` | Fast (median call ~1.3 s), JSON mode, and it reports exact token counts. The API is OpenAI-compatible, so the provider is a one-line swap. |
 | Privacy | Microsoft Presidio | Redacts personal data before anything leaves for the LLM. |
 | Telemetry in | OpenTelemetry (OTLP/HTTP, JSON or protobuf) | Any service already instrumented with OpenTelemetry can send to LogPulse with a collector config change and no code change. |
-| Evaluation | Loghub datasets, Drain3, pytest | Loghub provides real logs with human labels. Drain3 provides an independent answer key for unlabelled demo logs. There are 57 tests. |
+| Evaluation | Loghub datasets, Drain3, pytest | Loghub provides real logs with human labels. Drain3 provides an independent answer key for unlabelled demo logs. There are 64 tests. |
 
 ## Results
 
-All runs were on one Windows 11 laptop on 2026-11-19, with Docker Desktop for Redis and Kafka. Held-out runs used frozen code (`app.py` fingerprint `6562b17bbba5`). Result files are in [`results/`](results); runs ruined by the laptop sleeping are kept in [`results/invalid/`](results/invalid) with the reason.
+All runs were on one Windows 11 laptop on 2026-11-19, with Docker Desktop for Redis and Kafka. Held-out runs used frozen code (`app.py` fingerprint `6562b17bbba5`), from before OpenTelemetry context was added; that change only alters the prompt when a log carries attributes, which Loghub lines don't. Result files are in [`results/`](results); runs ruined by the laptop sleeping are kept in [`results/invalid/`](results/invalid) with the reason.
 
 This laptop needs ~19 ms for even an empty HTTP request, so absolute latencies are pessimistic. The comparisons (async vs sync, Redis on vs off) are fair, because both sides ran on the same machine.
 
@@ -158,6 +158,29 @@ All 13 rules from the live run were rated by hand in [`results/demo-live-2-revie
 
 The fixes are rarely wrong but often generic, such as "ensure the broker service is running and the network configuration is correct". The LLM sees one log line with no context. Several errors come from third-party software, so advice to change the code isn't actionable. Some causes are invisible from the log alone: the payment errors came from the demo's `paymentFailure` feature flag.
 
+### 6. Does OpenTelemetry context make the fixes better?
+
+**Yes, clearly: with context, 9 of 12 fixes were useful; without it, 0 of 12.**
+
+OpenTelemetry sends attributes with every log record. For `unable to open connection to broker`, the body says almost nothing, but the attributes say `addr: kafka:9092` and `err: dial tcp: lookup kafka on 127.0.0.11:53: no such host`. LogPulse now passes those attributes to the LLM with the first log of each kind (`LLM_CONTEXT=1`, the default).
+
+`tools/context_ab.py` ran a blind A/B test. It replayed the same 292 recorded demo logs ([`results/demo-recording-context.jsonl`](results/demo-recording-context.jsonl)) into two fresh apps, one with `LLM_CONTEXT=0` and one with `LLM_CONTEXT=1`. Then it put the two fixes for each of the 12 incident kinds side by side in random order, labelled A and B. They were rated useful / vague / wrong before the answer key was opened ([sheet](results/context-ab-20261201-222800.csv), [key](results/context-ab-20261201-222800.key.json)).
+
+| | Useful | Vague | Wrong | LLM calls | Tokens | Tokens per call |
+|---|---|---|---|---|---|---|
+| **With context** | **9** | 3 | 0 | 12 | 10,429 | 869 |
+| Without context | 0 | 11 | 1 | 14 | 7,080 | 506 |
+
+Example, `Error scraping metrics`:
+- **Without context:** "Check the metrics endpoint for availability and correct permissions."
+- **With context:** "Fix the DNS configuration or Kafka broker address so the collector can resolve the Kafka host." The attributes named the failing scraper (`kafka_metrics`).
+
+Caveats:
+- There are only 12 incident kinds, all from one demo session.
+- The ratings are one reviewer's.
+- The order was blind, but a fix that names a specific host or error gives away that it saw context.
+- Context costs about 70% more tokens per call. Calls happen only once per kind, so the total is still tiny next to calling the LLM for every log.
+
 ## Claims and their status
 
 | Claim | Status | Evidence |
@@ -168,24 +191,23 @@ The fixes are rarely wrong but often generic, such as "ensure the broker service
 | Rules recognise future incidents of known kinds | **Proven** | 99.7–100% on held-out test data |
 | New, never-seen incidents are left alone | **Proven** on these runs | 0 false matches on 122 new-kind test lines (1 in an earlier Zookeeper run) |
 | Reused rules give the right fix | **Mostly** | 99.5–100% precision, but 81% on Linux from one over-broad rule |
-| The fixes are good advice | **Partly** | 4 useful, 9 vague, 0 wrong of 13 |
+| The fixes are good advice | **Partly, much better with context** | Text only: 4 useful of 13 (live run), 0 of 12 (A/B). With OpenTelemetry context: 9 useful of 12 |
 | Works on real production telemetry | **Not tested** | OpenTelemetry Demo only |
 
 ## Limitations
 
 1. **A rule is checked against one example.** The guardrails confirm that a regex matches the incident it came from, never what else it will match, so an over-broad rule can slip through (Linux, 81%). Production logs have no labels, so nothing would flag it.
-2. **Fixes are generic.** The LLM sees one line, with no trace, code, configuration or incident history.
+2. **Fixes are still limited by what the LLM can see.** OpenTelemetry attributes took useful fixes from 0 to 9 of 12. But the LLM still has no code, configuration, runbooks or incident history, and logs without attributes (plain text, Loghub) get generic fixes.
 3. **Lookup grows with the number of rules, and rules never expire.** Every incident is tried against every regex in turn, and a saved rule is trusted forever.
 
 Smaller ones:
-- Only the log body is read, not the OpenTelemetry attributes.
 - Live matching has no regex timeout. The ReDoS probe runs only when a rule is accepted.
 - The in-memory compile queue is lost on restart.
 - SQLite allows one writer at a time.
 
 ## Future work
 
-1. **Context-aware fixes.** Give the LLM the OpenTelemetry attributes, nearby logs, and runbooks or past post-mortems found by retrieval. Add a useful / vague / wrong button to the dashboard and track the share rated useful.
+1. **More context for fixes.** OpenTelemetry attributes are done (Result 6). Next: nearby logs from the same trace, and runbooks or past post-mortems found by retrieval. Add a useful / vague / wrong button to the dashboard and track the share rated useful.
 2. **Rules that check themselves.** Before saving a rule, replay it over recently stored incidents and reject it, or ask for a tighter one, if it grabs incidents that Drain3 puts in other groups. Retire rules that drift.
 3. **Scale and real traffic.** Compile all rules into one matcher (a combined regex or Hyperscan), index rules by service, move to Postgres and Kubernetes, and run on a real production log stream.
 
@@ -197,7 +219,7 @@ static/index.html       live dashboard served at /
 docker-compose.yml      Redis + Kafka
 otel/                   collector config that forwards the OpenTelemetry Demo's logs to LogPulse
 tools/                  replay, dataset split, experiments, benchmark, Drain3 labelling, review sheet
-tests/                  57 tests (Groq is faked; Redis/Kafka integration tests need docker compose)
+tests/                  64 tests (Groq is faked; Redis/Kafka integration tests need docker compose)
 results/                every result file quoted above (JSON, CSV, recorded sessions)
 ```
 
@@ -255,9 +277,14 @@ These commands are the ones behind the results above. Each prints its numbers an
 # Held-out generalisation (starts its own app on port 8000)
 .\.venv\Scripts\python.exe tools\run_heldout.py --datasets HDFS,Zookeeper,Linux
 
+# Does OpenTelemetry context improve fixes? Blind A/B on a session recorded with the current app.py
+.\.venv\Scripts\python.exe tools\context_ab.py --recording results\demo-recording-context.jsonl
+#   rate quality_A / quality_B in the CSV it prints, then:
+.\.venv\Scripts\python.exe tools\context_ab.py --score results\context-ab-<time>.csv
+
 # Async vs sync (app running)
 .\.venv\Scripts\python.exe tools\benchmark.py --mode async --requests 300 --concurrency 1
 .\.venv\Scripts\python.exe tools\benchmark.py --mode sync  --requests 20  --concurrency 1
 ```
 
-Configuration is through environment variables: `GROQ_API_KEY`, `INGEST_API_KEY`, `LOGPULSE_DB`, `KAFKA_TOPIC`, `LOGPULSE_REDIS_KEY`, `REDIS_SHARING`, `OTLP_RECORD_FILE` and `PII_ENTITIES`. The Groq free tier caps tokens per day, and the full set of experiments uses roughly 150–200k, so spread them over two days if runs start failing with HTTP 429. Keep the machine awake during long runs: a sleep breaks Kafka timestamps and invalidates the latency numbers.
+Configuration is through environment variables: `GROQ_API_KEY`, `INGEST_API_KEY`, `LOGPULSE_DB`, `KAFKA_TOPIC`, `LOGPULSE_REDIS_KEY`, `REDIS_SHARING`, `OTLP_RECORD_FILE`, `LLM_CONTEXT` and `PII_ENTITIES`. The Groq free tier caps tokens per day, and the full set of experiments uses roughly 150–200k, so spread them over two days if runs start failing with HTTP 429. Keep the machine awake during long runs: a sleep breaks Kafka timestamps and invalidates the latency numbers.

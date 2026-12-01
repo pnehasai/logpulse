@@ -110,6 +110,7 @@ SYSTEM_LOGS_EXTRA_COLUMNS = {
     "resolved_at": "REAL",    # epoch seconds when a fix was attached
     "instance_id": "TEXT",    # which app instance handled it
     "lookup_ms": "REAL",      # time spent in the L1/L2 lookup itself
+    "context": "TEXT",        # JSON: OpenTelemetry attributes that came with the log (see extract_otlp_context)
 }
 LLM_CALLS_EXTRA_COLUMNS = {"instance_id": "TEXT"}
 RULES_EXTRA_COLUMNS = {
@@ -292,6 +293,9 @@ async def process_payload(payload: dict):
     message = payload["message"]
     service = payload["service"]
     level = payload["level"]
+    # Matching uses the message alone; the context only goes to the LLM, so a
+    # rule still covers every log of its kind whatever its attributes say.
+    context = payload.get("context") if isinstance(payload.get("context"), dict) else None
 
     lookup_started = time.perf_counter()
     pattern, fix, cache_source = await lookup_rule(message, LOCAL_RULE_CACHE)
@@ -301,15 +305,17 @@ async def process_payload(payload: dict):
         timestamp, service, level, message,
         payload.get("source"), payload.get("event_id"),
         payload.get("ingested_at"), consumed_at, INSTANCE_ID, lookup_ms,
+        json.dumps(context) if context else None,
     )
-    base_columns = "timestamp, service, level, message, source, event_id, ingested_at, consumed_at, instance_id, lookup_ms"
+    base_columns = ("timestamp, service, level, message, source, event_id, ingested_at, consumed_at, "
+                    "instance_id, lookup_ms, context")
 
     async with aiosqlite.connect(DB_PATH, timeout=30) as conn:
         if fix is not None:
             TELEMETRY_COUNTERS["cache_hits"] += 1
             await conn.execute(
                 f"INSERT INTO system_logs ({base_columns}, ai_analysis, routed_by, matched_rule, resolved_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 base_values + (fix, cache_source, pattern, time.time()),
             )
             await conn.commit()
@@ -320,7 +326,7 @@ async def process_payload(payload: dict):
         if not LEARNING_ENABLED:
             await conn.execute(
                 f"INSERT INTO system_logs ({base_columns}, ai_analysis, routed_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NO RULE (learning off)', 'MISS_LEARNING_OFF')",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NO RULE (learning off)', 'MISS_LEARNING_OFF')",
                 base_values,
             )
             await conn.commit()
@@ -328,13 +334,13 @@ async def process_payload(payload: dict):
 
         cursor = await conn.execute(
             f"INSERT INTO system_logs ({base_columns}, ai_analysis, routed_by) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPILING...', 'KAFKA_ASYNC_PROCESSOR')",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPILING...', 'KAFKA_ASYNC_PROCESSOR')",
             base_values,
         )
         log_id = cursor.lastrowid
         await conn.commit()
 
-    await COMPILE_QUEUE.put((message, log_id))
+    await COMPILE_QUEUE.put((message, log_id, context))
 
 
 async def ensure_topic_partitions() -> int:
@@ -420,7 +426,7 @@ async def _resolve_log(log_id: int, fix: str, routed_by: str, pattern: str | Non
         await conn.commit()
 
 
-async def handle_cache_miss(message: str, log_id: int):
+async def handle_cache_miss(message: str, log_id: int, context: dict | None = None):
     """
     Runs in the compile worker. Before spending tokens it checks the cache
     again: while this miss sat in the queue, an earlier log of the same kind
@@ -434,19 +440,19 @@ async def handle_cache_miss(message: str, log_id: int):
 
     if await try_acquire_compile_lock(message):
         try:
-            await compile_rule_with_ai(message, log_id)
+            await compile_rule_with_ai(message, log_id, context)
         finally:
             await release_compile_lock(message)
     else:
         print(f"🔒 [LOCK] Another instance is already compiling this message -- skipping duplicate Groq call: {message[:60]}")
-        await _recheck_cache_after_delay(message, log_id)
+        await _recheck_cache_after_delay(message, log_id, context=context)
 
 
 async def compile_worker(worker_id: int):
     while True:
-        message, log_id = await COMPILE_QUEUE.get()
+        message, log_id, context = await COMPILE_QUEUE.get()
         try:
-            await handle_cache_miss(message, log_id)
+            await handle_cache_miss(message, log_id, context)
         except Exception as e:
             print(f"⚠️ [COMPILE WORKER {worker_id}] Failed on log {log_id}: {type(e).__name__}: {e}")
             await _mark_compile_failed(log_id, f"{type(e).__name__}: {e}"[:200])
@@ -462,7 +468,8 @@ async def _lock_is_held(message: str) -> bool:
         return False
 
 
-async def _recheck_cache_after_delay(message: str, log_id: int, poll_seconds: float = 1.0):
+async def _recheck_cache_after_delay(message: str, log_id: int, poll_seconds: float = 1.0,
+                                     context: dict | None = None):
     """
     Another instance holds the compile lock for this exact message. Wait for
     its rule instead of paying the LLM again -- but keep polling while the
@@ -483,7 +490,7 @@ async def _recheck_cache_after_delay(message: str, log_id: int, poll_seconds: fl
     print(f"⚠️ [LOCK] No rule appeared for log {log_id} after the lock was released; compiling it here")
     if await try_acquire_compile_lock(message):
         try:
-            await compile_rule_with_ai(message, log_id)
+            await compile_rule_with_ai(message, log_id, context)
         finally:
             await release_compile_lock(message)
     else:
@@ -675,14 +682,95 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_compile_prompt(safe_log_message: str) -> str:
-    return (
+def build_compile_prompt(safe_log_message: str, safe_context: str | None = None) -> str:
+    """
+    Without context the prompt is exactly the original one, so runs on plain
+    text logs (the Loghub datasets) behave as before. With context, a block of
+    OpenTelemetry attributes is added for the fix only; the regex must still be
+    written from the log text, because matching never sees the attributes.
+    """
+    prompt = (
         f"Analyze this server log text: '{safe_log_message}'. "
         f"Generate a valid python regular expression pattern replacing changing variables with .* or \\d+. "
         f"Numbers may contain decimals. Placeholders in angle brackets such as <IP_ADDRESS> replaced "
         f"sensitive values: match each one with \\S+, never with the placeholder text itself. "
         f"Provide a 1-sentence fix."
     )
+    if safe_context:
+        prompt += (
+            "\nOpenTelemetry sent this context with the log. Use it to make the fix name the most likely "
+            "cause and a concrete next step. Write the regex from the log text only, never from this context:\n"
+            + safe_context
+        )
+    return prompt
+
+
+# =====================================================================
+# OPENTELEMETRY CONTEXT FOR THE LLM
+# =====================================================================
+# A log body alone is often too thin for a useful fix ("Error scraping
+# metrics"). OpenTelemetry sends attributes with every record: exception type
+# and message, the RPC or HTTP call that failed, the service version. Those go
+# to the LLM with the first log of each kind. LLM_CONTEXT=0 leaves them out,
+# so the effect on fix quality can be measured on the same logs.
+LLM_CONTEXT = os.environ.get("LLM_CONTEXT", "1") != "0"
+MAX_CONTEXT_ATTRIBUTES = 20
+MAX_CONTEXT_VALUE_CHARS = 300
+MAX_CONTEXT_STACKTRACE_CHARS = 800
+MAX_CONTEXT_CHARS = 2000
+
+# Resource attributes worth passing on; the rest (host ids, SDK versions,
+# container ids) describe the machine, not the failure.
+CONTEXT_RESOURCE_KEYS = (
+    "service.version", "service.namespace", "deployment.environment", "deployment.environment.name",
+    "telemetry.sdk.language", "process.runtime.name", "process.runtime.version",
+)
+# Never forwarded to the LLM, whatever Presidio would make of them.
+_SENSITIVE_KEY = re.compile(
+    r"password|passwd|secret|token|api[._-]?key|authorization|cookie|session|card|cvv|email|phone|ssn|iban",
+    re.IGNORECASE,
+)
+# trace_id, span.id, otelTraceID, ...: unique per request, no help to the LLM.
+_ID_KEY = re.compile(r"(trace|span)[._]?id$", re.IGNORECASE)
+
+
+def _keep_context_key(key: str) -> bool:
+    return bool(key) and not _SENSITIVE_KEY.search(key) and not _ID_KEY.search(key)
+
+
+def extract_otlp_context(resource: dict, scope_name: str | None, record_attributes: dict) -> dict:
+    """
+    Pure function: the attributes of one OTLP log record (plus a few resource
+    attributes and the instrumentation scope) -> a small, capped dict of
+    strings, with secrets and trace/span ids dropped.
+    """
+    context = {}
+    for key in CONTEXT_RESOURCE_KEYS:
+        if resource.get(key):
+            context[key] = resource[key]
+    if scope_name:
+        context["otel.scope.name"] = scope_name
+    for key, value in record_attributes.items():
+        if len(context) >= MAX_CONTEXT_ATTRIBUTES:
+            break
+        if value is None or not _keep_context_key(key):
+            continue
+        limit = MAX_CONTEXT_STACKTRACE_CHARS if key.endswith("stacktrace") else MAX_CONTEXT_VALUE_CHARS
+        value = str(value)
+        context[key] = value if len(value) <= limit else value[:limit] + "..."
+    return context
+
+
+def format_context(context: dict | None) -> str:
+    """
+    The context as 'key: value' lines for the prompt, capped in size. Filters
+    again, because context can also arrive on /v1/telemetry/ingest or from an
+    older recording, not only from extract_otlp_context.
+    """
+    if not context:
+        return ""
+    text = "\n".join(f"{key}: {value}" for key, value in context.items() if _keep_context_key(str(key)))
+    return text[:MAX_CONTEXT_CHARS]
 
 
 async def _request_rule_from_groq(client, prompt: str, log_id=None, mode: str = "pipeline", attempt: int = 1):
@@ -742,7 +830,7 @@ async def _request_rule_from_groq(client, prompt: str, log_id=None, mode: str = 
     raise RuntimeError("Groq kept rate-limiting the request")
 
 
-async def compile_rule_with_ai(log_message: str, log_id: int):
+async def compile_rule_with_ai(log_message: str, log_id: int, context: dict | None = None):
     print(f"🧠 [COMPILE] Starting AI compile for log {log_id}")
 
     if not GROQ_API_KEY:
@@ -757,8 +845,12 @@ async def compile_rule_with_ai(log_message: str, log_id: int):
         redacted = await asyncio.to_thread(redact_sensitive_data, log_message)
         safe_log_message = redacted[:MAX_LOG_MESSAGE_LENGTH_FOR_LLM]
         print(f"🧠 [COMPILE] Sending to Groq (after PII redaction): {safe_log_message!r}")
+        safe_context = None
+        if LLM_CONTEXT and context:
+            safe_context = await asyncio.to_thread(redact_sensitive_data, format_context(context))
+            print(f"🧠 [COMPILE] With {len(context)} OpenTelemetry context attribute(s)")
 
-        base_prompt = build_compile_prompt(safe_log_message)
+        base_prompt = build_compile_prompt(safe_log_message, safe_context)
         prompt = base_prompt
         regex_rule = remediation = None
         reason = "no attempt made"
@@ -839,6 +931,9 @@ class TelemetryPayload(BaseModel):
     message: str = Field(..., min_length=1, description="The raw log message text")
     source: str | None = Field(None, max_length=50, description="Where the log came from, e.g. loghub, benchmark")
     event_id: str | None = Field(None, max_length=200, description="Ground-truth template id, for labelled datasets")
+    context: dict[str, str] | None = Field(
+        None, description="Extra attributes for the LLM (e.g. exception.type); never used for matching"
+    )
 
 
 INGEST_API_KEY = os.environ.get("INGEST_API_KEY")
@@ -887,7 +982,10 @@ async def ingest_log_sync_baseline(payload: TelemetryPayload):
     if not GROQ_API_KEY:
         raise HTTPException(status_code=503, detail="GROQ_API_KEY is not set")
     redacted = await asyncio.to_thread(redact_sensitive_data, payload.message)
-    prompt = build_compile_prompt(redacted[:MAX_LOG_MESSAGE_LENGTH_FOR_LLM])
+    safe_context = None
+    if LLM_CONTEXT and payload.context:
+        safe_context = await asyncio.to_thread(redact_sensitive_data, format_context(payload.context))
+    prompt = build_compile_prompt(redacted[:MAX_LOG_MESSAGE_LENGTH_FOR_LLM], safe_context)
     try:
         async with httpx.AsyncClient() as client:
             _, fix = await _request_rule_from_groq(client, prompt, log_id=None, mode="sync_baseline")
@@ -978,6 +1076,7 @@ def parse_otlp_logs(body: dict, min_severity: int = OTLP_MIN_SEVERITY) -> list[d
         resource = {a.get("key"): _otlp_value_to_str(a.get("value") or {}) for a in attributes}
         service = resource.get("service.name") or "unknown-service"
         for scope_logs in resource_logs.get("scopeLogs") or []:
+            scope_name = (scope_logs.get("scope") or {}).get("name")
             for record in scope_logs.get("logRecords") or []:
                 message = _otlp_value_to_str(record.get("body") or {})
                 if not message or not message.strip():
@@ -986,7 +1085,13 @@ def parse_otlp_logs(body: dict, min_severity: int = OTLP_MIN_SEVERITY) -> list[d
                 if severity < min_severity:
                     continue
                 level = str(record.get("severityText") or "").upper() or _severity_label(severity)
-                payloads.append({"service": service, "level": level, "message": message, "source": "otlp"})
+                payload = {"service": service, "level": level, "message": message, "source": "otlp"}
+                record_attributes = {a.get("key"): _otlp_value_to_str(a.get("value") or {})
+                                     for a in record.get("attributes") or []}
+                context = extract_otlp_context(resource, scope_name, record_attributes)
+                if context:
+                    payload["context"] = context
+                payloads.append(payload)
     return payloads
 
 

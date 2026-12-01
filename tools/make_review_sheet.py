@@ -27,9 +27,12 @@ def build_rows(db_path: Path, samples: int = 3) -> list[dict]:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        # Databases from before LLM_CONTEXT have no context column.
+        has_context = "context" in {row[1] for row in conn.execute("PRAGMA table_info(system_logs)")}
+        context_column = "s.context" if has_context else "NULL"
         rules = conn.execute(
             "SELECT r.id, r.regex_pattern, r.cached_fix, s.message AS source_message, s.service AS source_service, "
-            "s.event_id AS source_event FROM compiled_rules_cache r LEFT JOIN system_logs s ON s.id = r.source_log_id "
+            f"s.event_id AS source_event, {context_column} AS source_context FROM compiled_rules_cache r LEFT JOIN system_logs s ON s.id = r.source_log_id "
             "ORDER BY r.id"
         ).fetchall()
         rows = []
@@ -45,6 +48,7 @@ def build_rows(db_path: Path, samples: int = 3) -> list[dict]:
                 "rule_id": rule["id"],
                 "service": rule["source_service"] or "",
                 "learned_from": rule["source_message"] or "",
+                "learned_from_context": rule["source_context"] or "",
                 "regex": rule["regex_pattern"],
                 "fix": rule["cached_fix"],
                 "times_reused": len(matches),

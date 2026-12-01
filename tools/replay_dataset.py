@@ -81,6 +81,8 @@ def load_recording(path: Path) -> list[dict]:
         row = {"service": r["service"], "level": r["level"], "message": r["message"], "source": "otlp-replay"}
         if r.get("event_id"):
             row["event_id"] = r["event_id"]
+        if r.get("context"):
+            row["context"] = r["context"]  # OpenTelemetry attributes, recorded since LLM_CONTEXT was added
         rows.append(row)
     return rows
 
